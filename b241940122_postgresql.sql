@@ -2834,3 +2834,566 @@ INSERT INTO summary_grade (student_id, offering_id, period, recorded_by, recorde
     (134, 16, 2, 1015, '2014-03-15 10:00:00+08', TRUE, 'edumap', NULL, NULL),
     (134, 16, 3, 1015, '2014-06-02 10:00:00+08', TRUE, 'edumap', NULL, NULL),
     (134, 16, 4, 1015, '2014-06-12 10:00:00+08', TRUE, 'edumap', NULL, NULL);
+SELECT setval(pg_get_serial_sequence('person','person_id'), (SELECT max(person_id) FROM person));
+SELECT setval(pg_get_serial_sequence('subject','subject_id'), (SELECT max(subject_id) FROM subject));
+SELECT setval(pg_get_serial_sequence('academic_year','year_id'), (SELECT max(year_id) FROM academic_year));
+SELECT setval(pg_get_serial_sequence('school_class','class_id'), (SELECT max(class_id) FROM school_class));
+SELECT setval(pg_get_serial_sequence('teaching_offering','offering_id'), (SELECT max(offering_id) FROM teaching_offering));
+
+-- 3. Дүн баталгаажуулах, түгжих, хянах дүрэм.
+-- Жишиг өгөгдөл нь гурван дамжуулалтын үеийн бэлэн төлөвтэй түүхэн seed.
+
+CREATE VIEW v_draft_summary AS
+SELECT summary_id, student_id, offering_id, period, recorded_by, recorded_at,
+       is_locked, delivery_stage, reviewed_by, reviewed_at
+FROM summary_grade
+WHERE NOT is_locked AND delivery_stage = 'journal'
+WITH LOCAL CHECK OPTION;
+
+CREATE VIEW v_guardian_published AS
+SELECT sg.guardian_id, r.student_id, r.offering_id, r.subject_name, r.period, r.term_grade
+FROM student_guardian sg JOIN v_term_result r ON sg.student_id = r.student_id
+JOIN summary_grade s ON (s.student_id,s.offering_id,s.period) = (r.student_id,r.offering_id,r.period)
+WHERE s.delivery_stage = 'esis' AND r.term_grade IS NOT NULL;
+
+CREATE VIEW v_manager_review_queue AS
+SELECT s.summary_id, s.student_id, o.class_id, o.subject_name,
+       s.period, s.delivery_stage, s.recorded_at
+FROM summary_grade s JOIN v_offering o USING (offering_id)
+WHERE s.is_locked AND s.reviewed_by IS NULL;
+
+-- Оноо, даалгавар, эцэслэлт бүгд хэрэгжилтийн нэг мөрийг бичих дарааллаар зохицно.
+-- Ингэснээр зэрэг гүйлгээ хуучин snapshot ашиглавал ижил мөр дээр мөргөлдөнө.
+CREATE FUNCTION guard_grade_workflow() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    old_off bigint;
+    new_off bigint;
+    old_student bigint;
+    new_student bigint;
+    old_period smallint;
+    new_period smallint;
+    offering_key bigint;
+    linked_class bigint;
+    instructor bigint;
+    ceiling_score numeric;
+    is_ready boolean;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN old_off := OLD.offering_id; END IF;
+    IF TG_OP <> 'DELETE' THEN new_off := NEW.offering_id; END IF;
+    FOR offering_key IN
+        SELECT DISTINCT x FROM (VALUES (old_off),(new_off)) AS ids(x)
+        WHERE x IS NOT NULL ORDER BY x
+    LOOP
+        UPDATE teaching_offering SET class_id=class_id WHERE offering_id=offering_key;
+    END LOOP;
+
+    IF TG_TABLE_NAME = 'assessment' THEN
+        IF TG_OP <> 'INSERT' THEN old_period := OLD.period; END IF;
+        IF TG_OP <> 'DELETE' THEN new_period := NEW.period; END IF;
+        IF EXISTS (
+            SELECT 1 FROM summary_grade s
+            WHERE s.is_locked AND
+              ((s.offering_id=old_off AND s.period=old_period)
+               OR (s.offering_id=new_off AND s.period=new_period))
+        ) THEN
+            RAISE EXCEPTION 'Түгжсэн үеийн даалгаврыг өөрчилж болохгүй.';
+        END IF;
+        IF TG_OP = 'UPDATE' THEN
+            IF EXISTS (
+                SELECT 1 FROM grade g
+                WHERE (g.offering_id,g.assessment_no)=(OLD.offering_id,OLD.assessment_no)
+                  AND g.score > NEW.max_score
+            ) THEN
+                RAISE EXCEPTION 'Өмнөх оноо шинэ дээд онооноос их байна.';
+            END IF;
+        END IF;
+
+    ELSIF TG_TABLE_NAME = 'grade' THEN
+        IF TG_OP <> 'INSERT' THEN
+            old_student := OLD.student_id;
+            SELECT period INTO old_period FROM assessment
+            WHERE (offering_id,assessment_no)=(OLD.offering_id,OLD.assessment_no);
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            new_student := NEW.student_id;
+            UPDATE student SET student_code=student_code WHERE person_id=new_student;
+            SELECT period,max_score INTO STRICT new_period,ceiling_score FROM assessment
+            WHERE (offering_id,assessment_no)=(NEW.offering_id,NEW.assessment_no);
+            SELECT class_id INTO STRICT linked_class FROM teaching_offering WHERE offering_id=new_off;
+            IF NOT EXISTS (SELECT 1 FROM enrollment WHERE student_id=new_student AND class_id=linked_class) THEN
+                RAISE EXCEPTION 'Сурагч тухайн ангид элсээгүй.';
+            END IF;
+            IF NEW.score > ceiling_score THEN
+                RAISE EXCEPTION 'Оноо даалгаврын дээд хязгаараас их байна.';
+            END IF;
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM summary_grade s WHERE s.is_locked AND
+              ((s.offering_id,s.student_id,s.period)=(old_off,old_student,old_period)
+               OR (s.offering_id,s.student_id,s.period)=(new_off,new_student,new_period))
+        ) THEN
+            RAISE EXCEPTION 'Түгжсэн дүнгийн эх оноог өөрчилж болохгүй.';
+        END IF;
+
+    ELSIF TG_TABLE_NAME = 'summary_grade' THEN
+        IF TG_OP = 'DELETE' THEN
+            IF OLD.is_locked THEN RAISE EXCEPTION 'Түгжсэн дүнг устгах боломжгүй.'; END IF;
+            RETURN OLD;
+        END IF;
+        IF TG_OP = 'INSERT' AND NEW.delivery_stage <> 'journal' THEN
+            RAISE EXCEPTION 'Эхний төлөв journal байна.';
+        END IF;
+        IF TG_OP = 'UPDATE' THEN
+            IF OLD.is_locked AND (
+                NOT NEW.is_locked OR
+                (OLD.summary_id,OLD.student_id,OLD.offering_id,OLD.period,OLD.recorded_by,OLD.recorded_at)
+                IS DISTINCT FROM
+                (NEW.summary_id,NEW.student_id,NEW.offering_id,NEW.period,NEW.recorded_by,NEW.recorded_at)
+            ) THEN
+                RAISE EXCEPTION 'Түгжсэн дүнгийн бүртгэлийг өөрчлөх боломжгүй.';
+            END IF;
+            IF NEW.delivery_stage <> OLD.delivery_stage AND NOT (
+                (OLD.delivery_stage='journal' AND NEW.delivery_stage='edumap')
+                OR (OLD.delivery_stage='edumap' AND NEW.delivery_stage='esis')
+            ) THEN
+                RAISE EXCEPTION 'Төлөв journal, edumap, esis дарааллаар шилжинэ.';
+            END IF;
+            IF OLD.is_locked THEN RETURN NEW; END IF;
+        END IF;
+        UPDATE student SET student_code=student_code WHERE person_id=NEW.student_id;
+        SELECT o.class_id,c.homeroom_teacher_id INTO STRICT linked_class,instructor
+        FROM teaching_offering o JOIN school_class c USING (class_id)
+        WHERE o.offering_id=new_off;
+        IF NEW.recorded_by <> instructor OR NOT EXISTS (
+            SELECT 1 FROM enrollment WHERE student_id=NEW.student_id AND class_id=linked_class
+        ) THEN
+            RAISE EXCEPTION 'Нэгдсэн дүнг тухайн ангийн сурагчид анги удирдсан багшаар бүртгэнэ.';
+        END IF;
+        IF NEW.is_locked THEN
+            IF NEW.period < 4 THEN
+                SELECT EXISTS (
+                    SELECT 1 FROM v_term_result r WHERE r.student_id=NEW.student_id
+                    AND r.offering_id=new_off AND r.period=NEW.period AND r.term_grade IS NOT NULL
+                ) INTO is_ready;
+            ELSE
+                SELECT EXISTS (
+                    SELECT 1 FROM v_year_result r WHERE r.student_id=NEW.student_id AND r.offering_id=new_off
+                ) AND (SELECT count(*)=3 FROM summary_grade s
+                       WHERE s.student_id=NEW.student_id AND s.offering_id=new_off
+                         AND s.period<4 AND s.is_locked) INTO is_ready;
+            END IF;
+            IF NOT is_ready THEN
+                RAISE EXCEPTION 'Оноо, жин 100%% эсвэл жилийн бүрэлдэхүүн дутуу байна.';
+            END IF;
+        END IF;
+    END IF;
+
+    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER assessment_weight_and_lock BEFORE INSERT OR UPDATE OR DELETE ON assessment
+FOR EACH ROW EXECUTE FUNCTION guard_grade_workflow();
+
+CREATE TRIGGER grade_score_and_lock BEFORE INSERT OR UPDATE OR DELETE ON grade
+FOR EACH ROW EXECUTE FUNCTION guard_grade_workflow();
+
+CREATE TRIGGER summary_finalize_guard BEFORE INSERT OR UPDATE OR DELETE ON summary_grade
+FOR EACH ROW EXECUTE FUNCTION guard_grade_workflow();
+
+-- Жил доторх элсэлт, хичээлийн хуваарилалт, түүхэн холбооны шалгалт.
+CREATE FUNCTION guard_academic_structure() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    year_key bigint;
+    subject_key bigint;
+    linked_class bigint;
+    old_student bigint;
+    new_student bigint;
+    lock_key bigint;
+    changed_link boolean;
+BEGIN
+    IF TG_TABLE_NAME = 'teaching_offering' THEN
+        IF TG_OP = 'UPDATE' THEN
+            IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
+            IF (NEW.class_id,NEW.teacher_id) IS DISTINCT FROM (OLD.class_id,OLD.teacher_id)
+               AND (EXISTS (SELECT 1 FROM grade WHERE offering_id=OLD.offering_id)
+                    OR EXISTS (SELECT 1 FROM summary_grade WHERE offering_id=OLD.offering_id)) THEN
+                RAISE EXCEPTION 'Дүнтэй хэрэгжилтийн анги, багшийг солих боломжгүй.';
+            END IF;
+        END IF;
+        -- Багшийн мэргэшил, ангийн хэрэгжилт зэрэг өөрчлөгдөхөд ижил мөрүүдийг түгжинэ.
+        UPDATE teacher SET subject_id=subject_id WHERE person_id=NEW.teacher_id RETURNING subject_id INTO subject_key;
+        UPDATE school_class SET section=section WHERE class_id=NEW.class_id;
+        IF EXISTS (
+            SELECT 1 FROM teaching_offering o JOIN teacher t ON t.person_id=o.teacher_id
+            WHERE o.class_id=NEW.class_id AND t.subject_id=subject_key AND o.offering_id<>NEW.offering_id
+        ) THEN RAISE EXCEPTION 'Ангид энэ хичээлийн хэрэгжилт бүртгэгдсэн.'; END IF;
+    ELSIF TG_TABLE_NAME = 'teacher' THEN
+        IF TG_OP = 'UPDATE' THEN
+            IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
+            IF NEW.subject_id<>OLD.subject_id
+               AND EXISTS (SELECT 1 FROM teaching_offering WHERE teacher_id=OLD.person_id) THEN
+                RAISE EXCEPTION 'Хэрэгжилттэй багшийн хичээлийг солих боломжгүй.';
+            END IF;
+        END IF;
+        IF NEW.mentor_id IS NOT NULL AND EXISTS (
+            WITH RECURSIVE mentors(id) AS (
+                SELECT NEW.mentor_id
+                UNION
+                SELECT t.mentor_id FROM teacher t JOIN mentors m ON t.person_id=m.id
+                WHERE t.mentor_id IS NOT NULL
+            )
+            SELECT 1 FROM mentors WHERE id=NEW.person_id
+        ) THEN RAISE EXCEPTION 'Багш чиглүүлэх холбоо мөчлөг үүсгэж байна.'; END IF;
+    ELSIF TG_TABLE_NAME = 'school_class' THEN
+        IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
+        IF NEW.year_id<>OLD.year_id AND EXISTS (SELECT 1 FROM enrollment WHERE class_id=OLD.class_id) THEN
+            RAISE EXCEPTION 'Элсэлттэй ангийн хичээлийн жилийг солих боломжгүй.';
+        END IF;
+    ELSIF TG_TABLE_NAME = 'enrollment' THEN
+        IF TG_OP <> 'INSERT' THEN old_student := OLD.student_id; END IF;
+        IF TG_OP <> 'DELETE' THEN new_student := NEW.student_id; END IF;
+        FOR lock_key IN
+            SELECT DISTINCT x FROM (VALUES (old_student),(new_student)) AS ids(x)
+            WHERE x IS NOT NULL ORDER BY x
+        LOOP
+            UPDATE student SET student_code=student_code WHERE person_id=lock_key;
+        END LOOP;
+        IF TG_OP <> 'INSERT' THEN
+            changed_link := TG_OP='DELETE';
+            IF TG_OP='UPDATE' THEN
+                changed_link := (NEW.student_id,NEW.class_id) IS DISTINCT FROM (OLD.student_id,OLD.class_id);
+            END IF;
+            IF changed_link THEN
+                IF EXISTS (
+                    SELECT 1 FROM teaching_offering o
+                    WHERE o.class_id=OLD.class_id AND (
+                        EXISTS (SELECT 1 FROM grade g WHERE g.student_id=old_student AND g.offering_id=o.offering_id)
+                        OR EXISTS (SELECT 1 FROM summary_grade s WHERE s.student_id=old_student AND s.offering_id=o.offering_id)
+                    )
+                ) THEN RAISE EXCEPTION 'Дүнтэй элсэлтийг шилжүүлэх эсвэл устгах боломжгүй.'; END IF;
+            END IF;
+        END IF;
+        IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+        UPDATE school_class SET section=section WHERE class_id=NEW.class_id RETURNING year_id INTO year_key;
+        linked_class := NULL;
+        IF TG_OP='UPDATE' THEN
+            IF OLD.student_id=NEW.student_id THEN linked_class:=OLD.class_id; END IF;
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM enrollment e JOIN school_class c USING (class_id)
+            WHERE e.student_id=NEW.student_id AND c.year_id=year_key AND e.class_id IS DISTINCT FROM linked_class
+        ) THEN RAISE EXCEPTION 'Сурагч нэг хичээлийн жилд нэг ангид бүртгүүлнэ.'; END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER offering_one_class_subject BEFORE INSERT OR UPDATE ON teaching_offering
+FOR EACH ROW EXECUTE FUNCTION guard_academic_structure();
+CREATE TRIGGER teacher_preserve_subject BEFORE INSERT OR UPDATE ON teacher
+FOR EACH ROW EXECUTE FUNCTION guard_academic_structure();
+CREATE TRIGGER class_preserve_year BEFORE UPDATE ON school_class
+FOR EACH ROW EXECUTE FUNCTION guard_academic_structure();
+CREATE TRIGGER enrollment_one_class_year BEFORE INSERT OR UPDATE OR DELETE ON enrollment
+FOR EACH ROW EXECUTE FUNCTION guard_academic_structure();
+
+-- Хэрэглээний функцууд. Caller эрхээ хэвээр ашиглана.
+CREATE FUNCTION finalize_result(p_student bigint,p_offering bigint,p_period integer)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE out_id bigint;
+BEGIN
+    UPDATE summary_grade SET is_locked=TRUE
+    WHERE student_id=p_student AND offering_id=p_offering AND period=p_period AND NOT is_locked
+    RETURNING summary_id INTO out_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Эцэслэх ноорог олдсонгүй.'; END IF;
+    RETURN out_id;
+END;
+$$;
+
+CREATE FUNCTION review_result(p_summary bigint,p_manager bigint)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE out_id bigint;
+BEGIN
+    UPDATE summary_grade
+    SET reviewed_by=p_manager,reviewed_at=clock_timestamp()
+    WHERE summary_id=p_summary AND is_locked
+    RETURNING summary_id INTO out_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Хянах түгжсэн дүн олдсонгүй.'; END IF;
+    RETURN out_id;
+END;
+$$;
+
+COMMIT;
+
+-- 4. Тайлангийн 20 асуулга.
+-- А01. 10А ангийн сурагч бүрийн I улирлын бүрэн дүн.
+SELECT r.student_id, r.subject_name, r.period, round(r.term_grade, 2) AS term_grade
+FROM v_term_result r
+WHERE r.class_id = 1 AND r.period = 1 AND r.term_grade IS NOT NULL
+ORDER BY r.student_id, r.subject_id;
+
+-- А02. Сурагч бүрийн I улиралд хичээл тус бүрээр авсан хамгийн өндөр оноо.
+SELECT n.student_id, o.subject_name, n.period, round(max(n.normalized_score), 2) AS highest
+FROM v_normal_score n JOIN v_offering o USING (offering_id)
+WHERE n.period = 1
+GROUP BY n.student_id, o.subject_id, o.subject_name, n.period
+ORDER BY n.student_id, o.subject_id;
+
+-- А03. Математикийн I улирлын дундажийг анги тус бүрээр.
+SELECT class_id, round(avg(term_grade), 2) AS class_average
+FROM v_term_result
+WHERE subject_id = 1 AND period = 1 AND term_grade IS NOT NULL
+GROUP BY class_id ORDER BY class_id;
+
+-- А04. Бүрэн дүнгээс 60 ба түүнээс дээш мөрүүдийг EXCEPT-ээр хасна.
+WITH below_threshold AS (
+    SELECT student_id, offering_id, subject_id, period, term_grade
+    FROM v_term_result
+    WHERE term_grade IS NOT NULL
+    EXCEPT
+    SELECT student_id, offering_id, subject_id, period, term_grade
+    FROM v_term_result
+    WHERE term_grade >= 60
+)
+SELECT DISTINCT student_id, subject_id, period, round(term_grade, 2) AS term_grade
+FROM below_threshold
+ORDER BY student_id, subject_id, period, term_grade;
+
+-- А05. 10А-ийн дүнг ангийн дугаарын дарааллаар харуулна.
+SELECT e.class_number, e.student_id, r.subject_name, r.period, round(r.term_grade, 2) AS term_grade
+FROM enrollment e JOIN v_term_result r
+ON r.student_id = e.student_id AND r.class_id = e.class_id
+WHERE e.class_id = 1 AND r.term_grade IS NOT NULL
+ORDER BY e.class_number, r.subject_id, r.period;
+
+-- А06. №01 сурагчийн гурван улирлын дүнг зэрэгцүүлж, дутуу үед NULL үзүүлнэ.
+SELECT subject_id, subject_name,
+       round(max(CASE WHEN period = 1 THEN term_grade END), 2) AS p1,
+       round(max(CASE WHEN period = 2 THEN term_grade END), 2) AS p2,
+       round(max(CASE WHEN period = 3 THEN term_grade END), 2) AS p3
+FROM v_term_result
+WHERE class_id = 1 AND student_id = 1
+GROUP BY subject_id, subject_name ORDER BY subject_id;
+
+-- А07. 10А ангийн сурагч–хичээлийн бүрэн дүнгийн дундажийг улирлаар.
+SELECT period, round(avg(term_grade), 2) AS class_average
+FROM v_term_result WHERE class_id = 1 AND term_grade IS NOT NULL
+GROUP BY period ORDER BY period;
+
+-- А08. 10А-ийн Математикийн дэвших шалгалт. Жишиг босго 60.
+SELECT count(CASE WHEN n.normalized_score >= 60 THEN 1 END) AS passed,
+       count(CASE WHEN n.normalized_score < 60 THEN 1 END) AS failed,
+       count(CASE WHEN n.normalized_score IS NULL THEN 1 END) AS missing
+FROM enrollment e LEFT JOIN v_normal_score n
+ON n.student_id = e.student_id AND n.offering_id = 1 AND n.period = 4
+WHERE e.class_id = 1;
+
+-- А09. Хичээл тус бүрийн сурагчдын бүрэн жилийн дүнгийн дундаж.
+SELECT subject_id, subject_name, round(avg(year_grade), 2) AS year_average
+FROM v_year_result GROUP BY subject_id, subject_name ORDER BY subject_id;
+
+-- А10. Жишиг асран хамгаалагч 2001-д харагдах 10А-ийн нийтлэгдсэн дүн.
+-- Давхар NOT EXISTS нь тухайн сурагч бүх хичээл–улирлын дүнг харах боломжтой эсэхийг шалгана.
+WITH terms(period) AS (VALUES (1),(2),(3)),
+required AS (
+    SELECT o.offering_id, p.period FROM teaching_offering o CROSS JOIN terms p WHERE o.class_id = 1
+), visible AS (
+    SELECT r.student_id, r.offering_id, r.subject_name, r.period, r.term_grade
+    FROM student_guardian sg JOIN v_term_result r ON r.student_id = sg.student_id
+    JOIN summary_grade s ON s.student_id = r.student_id
+                         AND s.offering_id = r.offering_id AND s.period = r.period
+    WHERE sg.guardian_id = 2001 AND r.class_id = 1 AND s.delivery_stage = 'esis'
+          AND r.term_grade IS NOT NULL
+)
+SELECT v.student_id, v.subject_name, v.period, round(v.term_grade, 2) AS term_grade,
+       EXISTS (SELECT 1 FROM required) AND NOT EXISTS (
+           SELECT 1 FROM required q WHERE NOT EXISTS (
+               SELECT 1 FROM visible v2 WHERE v2.student_id = v.student_id
+                   AND v2.offering_id = q.offering_id AND v2.period = q.period
+           )
+       ) AS sees_all
+FROM visible v ORDER BY v.student_id, v.offering_id, v.period;
+
+-- А11. Тав ба түүнээс олон сурагчтай ангиуд.
+SELECT c.class_id, c.grade_level, c.section, count(e.student_id) AS enrolled
+FROM school_class c LEFT JOIN enrollment e USING (class_id)
+GROUP BY c.class_id, c.grade_level, c.section
+HAVING count(e.student_id) >= 5 ORDER BY enrolled DESC, c.class_id;
+
+-- А12. Даалгаврын жингийн нийлбэр 100% болсон хэрэгжилт, улирлууд.
+SELECT offering_id, period, sum(weight_pct) AS total_weight
+FROM assessment WHERE period <= 3
+GROUP BY offering_id, period HAVING sum(weight_pct) = 100
+ORDER BY offering_id, period;
+
+-- А13. Гураваас олон бүрэн жилийн дүнтэй бөгөөд дундаж нь 70-аас дээш хичээлүүд.
+SELECT subject_id, subject_name, count(*) AS student_offerings, round(avg(year_grade), 2) AS mean_year
+FROM v_year_result GROUP BY subject_id, subject_name
+HAVING count(*) > 3 AND avg(year_grade) > 70 ORDER BY mean_year DESC, subject_id;
+
+-- А14. Сурагч, улирлаар бүлэглэсэн онооноос дүн нь дутуу 10А-ийн хичээлүүд.
+SELECT e.class_number, r.subject_name, r.period
+FROM v_term_result r JOIN enrollment e USING (student_id, class_id)
+WHERE r.class_id = 1 AND r.term_grade IS NULL ORDER BY e.class_number, r.subject_id, r.period;
+
+-- А15. I улиралд өөрийн анги–хичээлийн дунджаас өндөр дүн авсан сурагчид.
+SELECT r.student_id, r.class_id, r.subject_name, round(r.term_grade, 2) AS term_grade
+FROM v_term_result r
+WHERE r.period = 1 AND r.term_grade > (
+    SELECT avg(x.term_grade) FROM v_term_result x
+    WHERE x.offering_id = r.offering_id AND x.period = r.period
+)
+ORDER BY r.class_id, r.subject_id, r.student_id;
+
+-- А16. Асран хамгаалагчийн холбоо бүртгээгүй 10Б-ийн сурагчид.
+SELECT e.student_id, e.class_number
+FROM enrollment e WHERE e.class_id = 2 AND NOT EXISTS (
+    SELECT 1 FROM student_guardian x WHERE x.student_id = e.student_id
+)
+ORDER BY e.class_number;
+
+-- А17. 10А-ийн удирдсан багш болон хичээл заадаг багш нарын давхардалгүй жагсаалт.
+SELECT homeroom_teacher_id AS teacher_id FROM school_class WHERE class_id = 1
+UNION
+SELECT teacher_id FROM teaching_offering WHERE class_id = 1
+ORDER BY teacher_id;
+
+-- А18. 10А-ийн жилийн дүнг хичээл тус бүрээр ижил оноонд ижил байр олгон жагсаана.
+SELECT student_id, subject_name, round(year_grade, 2) AS year_grade,
+       dense_rank() OVER (PARTITION BY subject_id ORDER BY year_grade DESC) AS rank_in_subject
+FROM v_year_result WHERE class_id = 1
+ORDER BY subject_id, rank_in_subject, student_id;
+
+-- А19. Сурагчийн улирлын дүн өмнөх улирлаас хэдээр өөрчлөгдсөн бэ?
+WITH trend AS (
+    SELECT student_id, subject_name, subject_id, period, term_grade,
+           lag(term_grade) OVER (PARTITION BY student_id, offering_id ORDER BY period) AS previous
+    FROM v_term_result WHERE class_id = 1
+)
+SELECT student_id, subject_name, period, round(term_grade, 2) AS term_grade,
+       round(term_grade - previous, 2) AS grade_change
+FROM trend ORDER BY student_id, subject_id, period;
+
+-- А20. Хамгийн цөөн сурагчтай ангиудыг нэгтгэлийн дэд асуулгаар олно.
+WITH sizes AS (
+    SELECT c.class_id, count(e.student_id) AS size
+    FROM school_class c LEFT JOIN enrollment e USING (class_id) GROUP BY c.class_id
+)
+SELECT class_id, size FROM sizes WHERE size = (SELECT min(size) FROM sizes) ORDER BY class_id;
+
+-- 5. Мөрийн тоо, гар бодолт, жилийн дүнг шалгах.
+SELECT current_database() AS database_name, version() AS server_version;
+
+-- Үндсэн 15 хүснэгтийн мөрийн тоо.
+SELECT 'AcademicYear' AS table_name, count(*) AS rows FROM academic_year
+UNION ALL SELECT 'Assessment',count(*) FROM assessment
+UNION ALL SELECT 'Enrollment',count(*) FROM enrollment
+UNION ALL SELECT 'Grade',count(*) FROM grade
+UNION ALL SELECT 'Guardian',count(*) FROM guardian
+UNION ALL SELECT 'Manager',count(*) FROM manager
+UNION ALL SELECT 'Person',count(*) FROM person
+UNION ALL SELECT 'PersonPhone',count(*) FROM person_phone
+UNION ALL SELECT 'SchoolClass',count(*) FROM school_class
+UNION ALL SELECT 'Student',count(*) FROM student
+UNION ALL SELECT 'StudentGuardian',count(*) FROM student_guardian
+UNION ALL SELECT 'Subject',count(*) FROM subject
+UNION ALL SELECT 'SummaryGrade',count(*) FROM summary_grade
+UNION ALL SELECT 'Teacher',count(*) FROM teacher
+UNION ALL SELECT 'TeachingOffering',count(*) FROM teaching_offering
+ORDER BY table_name;
+
+-- 5-р үе шатны яг ижил зургаан мөрөөр А1, А3, А7-ыг шалгана.
+WITH d AS (
+    SELECT * FROM v_term_result WHERE offering_id=1 AND student_id<=3 AND period IN (1,2)
+), results (test, item, score) AS (
+    SELECT 'A1',student_id,round(term_grade,2) FROM d WHERE period=1
+    UNION ALL SELECT 'A3',class_id,round(avg(term_grade),2) FROM d WHERE period=1 GROUP BY class_id
+    UNION ALL SELECT 'A7',period,round(avg(term_grade),2) FROM d GROUP BY period
+), expected (test,item,score) AS (
+    VALUES ('A1',1,80.00),('A1',2,67.50),('A1',3,89.50),
+           ('A3',1,79.00),('A7',1,79.00),('A7',2,81.00)
+)
+SELECT coalesce(a.test,b.test) AS test, coalesce(a.item,b.item) AS item,
+       a.score AS sql_result, b.score AS manual_result,
+       a.score IS NOT NULL AND b.score IS NOT NULL AND a.score=b.score AS matched
+FROM results a FULL JOIN expected b USING (test,item)
+ORDER BY test,item;
+
+-- 10А-ийн Математикийн 40 жилийн дүнг тулгах.
+-- Зөрүүтэй эсвэл байхгүй мөрийг matched-д оруулахгүй.
+WITH expected (student_id, grade) AS (
+    VALUES
+        (1, 83.50), (2, 70.88), (3, 91.38), (4, 60.63), (5, 85.50),
+        (6, 75.50), (7, 89.63), (8, 64.50), (9, 95.75), (10, 73.50),
+        (11, 85.00), (12, 69.00), (13, 91.88), (14, 61.38), (15, 81.50),
+        (16, 94.13), (17, 67.75), (18, 86.00), (19, 74.50), (20, 96.75),
+        (21, 59.00), (22, 81.50), (23, 89.75), (24, 70.00), (25, 91.75),
+        (26, 78.50), (27, 63.00), (28, 86.50), (29, 73.00), (30, 94.38),
+        (31, 64.25), (32, 87.00), (33, 76.50), (34, 97.88), (35, 65.75),
+        (36, 82.50), (37, 72.50), (38, 89.50), (39, 74.25), (40, 95.75)
+), actual AS (
+    SELECT student_id, round(year_grade,2) AS grade FROM v_year_result
+    WHERE offering_id=1
+), compared AS (
+    SELECT e.grade AS expected_grade, a.grade AS actual_grade
+    FROM expected e FULL JOIN actual a USING (student_id)
+)
+SELECT count(*) AS total_rows,
+       count(CASE WHEN expected_grade=actual_grade THEN 1 END) AS matched,
+       count(CASE WHEN expected_grade IS DISTINCT FROM actual_grade THEN 1 END) AS mismatched
+FROM compared;
+
+-- 6. 40 сурагчийн дүнгийн табель.
+-- 10А · Математик · 2026–2027. Жишиг табелийн 40 сурагч.
+-- Дүнгийн мөр бүр сурагчийн ангийн дугаар, хичээлийн хэрэгжилтээр холбогдоно.
+WITH math_offering AS (
+    SELECT o.offering_id, o.class_id
+    FROM v_offering o
+    JOIN school_class c ON c.class_id = o.class_id
+    JOIN academic_year y ON y.year_id = c.year_id
+    WHERE c.grade_level = 10 AND c.section = 'А'
+      AND y.year_name = '2026–2027'
+      AND o.subject_name = 'Математик'
+),
+exam_scores AS (
+    SELECT n.student_id, n.offering_id,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 1 AND a.kind = 'Түвшин') AS level_1,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 1 AND a.kind = 'Явц') AS progress_1,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 2 AND a.kind = 'Түвшин') AS level_2,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 2 AND a.kind = 'Явц') AS progress_2,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 3 AND a.kind = 'Түвшин') AS level_3,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 3 AND a.kind = 'Явц') AS progress_3,
+           MAX(n.normalized_score) FILTER (WHERE n.period = 4) AS promotion
+    FROM v_normal_score n
+    JOIN math_offering o USING (offering_id)
+    JOIN assessment a USING (offering_id, assessment_no)
+    GROUP BY n.student_id, n.offering_id
+),
+term_scores AS (
+    SELECT r.student_id, r.offering_id,
+           MAX(r.term_grade) FILTER (WHERE r.period = 1) AS term_1,
+           MAX(r.term_grade) FILTER (WHERE r.period = 2) AS term_2,
+           MAX(r.term_grade) FILTER (WHERE r.period = 3) AS term_3
+    FROM v_term_result r
+    JOIN math_offering o USING (offering_id)
+    GROUP BY r.student_id, r.offering_id
+)
+SELECT e.class_number AS сурагчийн_дугаар,
+       ROUND(x.level_1, 2) AS түвшин_1,
+       ROUND(x.progress_1, 2) AS явц_1,
+       ROUND(t.term_1, 2) AS улирал_1,
+       ROUND(x.level_2, 2) AS түвшин_2,
+       ROUND(x.progress_2, 2) AS явц_2,
+       ROUND(t.term_2, 2) AS улирал_2,
+       ROUND(x.level_3, 2) AS түвшин_3,
+       ROUND(x.progress_3, 2) AS явц_3,
+       ROUND(t.term_3, 2) AS улирал_3,
+       ROUND(x.promotion, 2) AS анги_дэвших_шалгалт,
+       ROUND(y.year_grade, 2) AS эцсийн_дүн
+FROM math_offering o
+JOIN enrollment e ON e.class_id = o.class_id
+LEFT JOIN exam_scores x ON (x.student_id, x.offering_id) = (e.student_id, o.offering_id)
+LEFT JOIN term_scores t ON (t.student_id, t.offering_id) = (e.student_id, o.offering_id)
+LEFT JOIN v_year_result y ON (y.student_id, y.offering_id) = (e.student_id, o.offering_id)
+ORDER BY e.class_number;
